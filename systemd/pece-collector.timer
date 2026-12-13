@@ -1,0 +1,9 @@
+[Unit]
+Description=Start Nifty PE-CE collector every trading day at 09:10 IST
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 03:40:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

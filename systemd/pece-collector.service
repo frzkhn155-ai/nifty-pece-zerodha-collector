@@ -1,0 +1,17 @@
+[Unit]
+Description=Nifty PE-CE Zerodha option-chain collector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/nifty-pece-zerodha-collector
+EnvironmentFile=/home/ubuntu/nifty-pece-zerodha-collector/.env
+ExecStart=/home/ubuntu/nifty-pece-zerodha-collector/.venv/bin/python collector.py
+Restart=on-failure
+RestartSec=30
+# Access tokens expire daily; refresh before market open
+
+[Install]
+WantedBy=multi-user.target
