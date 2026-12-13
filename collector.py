@@ -23,18 +23,18 @@ import argparse
 import csv
 import datetime as dt
 import logging
-import math
 import os
 import signal
 import sys
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
 from kiteconnect import KiteConnect
 
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -45,14 +45,10 @@ def setup_logging() -> logging.Logger:
         format="%(asctime)s %(levelname)-8s %(message)s",
         datefmt="%H:%M:%S",
     )
-    # Force IST timestamps
     logging.Formatter.converter = lambda *a: dt.datetime.now(IST).timetuple()
     return logging.getLogger("pece-collector")
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 def hm(minutes: int) -> str:
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
@@ -62,171 +58,139 @@ def now_ist() -> dt.datetime:
 
 
 # ---------------------------------------------------------------------------
-# Instrument discovery
+# Instrument discovery (cached for the session)
 # ---------------------------------------------------------------------------
-def find_contracts(kite: KiteConnect, underlying: str = "NIFTY"):
-    """Return (fut_token, fut_symbol, lot_size, option_expiry_str)."""
-    log = logging.getLogger("pece-collector")
-    instruments = kite.instruments("NFO")
-    today = now_ist().date()
+class ContractCache:
+    def __init__(self, kite: KiteConnect, underlying: str = "NIFTY"):
+        self.kite = kite
+        self.underlying = underlying
+        self.fut_token: int = 0
+        self.fut_symbol: str = ""
+        self.lot: int = 65
+        self.expiry: str = ""
+        self.option_tokens: List[int] = []
+        self.type_map: Dict[int, str] = {}  # token -> "CE" | "PE"
+        self._load()
 
-    futs = []
-    expiries = set()
+    def _load(self):
+        log = logging.getLogger("pece-collector")
+        instruments = self.kite.instruments("NFO")
+        today = now_ist().date()
 
-    for i in instruments:
-        if i.get("name") != underlying:
-            continue
-        if i["instrument_type"] == "FUT":
-            exp = i["expiry"]
-            if exp >= today:
-                futs.append({
-                    "token": i["instrument_token"],
-                    "symbol": i["tradingsymbol"],
-                    "expiry": exp,
-                    "lot": int(i.get("lot_size") or 65),
-                })
-        elif i["instrument_type"] in ("CE", "PE"):
-            exp = i["expiry"]
-            if exp >= today:
-                expiries.add(exp)
+        futs = []
+        expiries = set()
+        options = []
 
-    if not futs:
-        raise SystemExit(f"No live {underlying} futures found")
+        for i in instruments:
+            if i.get("name") != self.underlying:
+                continue
+            if i["instrument_type"] == "FUT":
+                exp = i["expiry"]
+                if exp >= today:
+                    futs.append({
+                        "token": i["instrument_token"],
+                        "symbol": i["tradingsymbol"],
+                        "expiry": exp,
+                        "lot": int(i.get("lot_size") or 65),
+                    })
+            elif i["instrument_type"] in ("CE", "PE"):
+                exp = i["expiry"]
+                if exp >= today:
+                    expiries.add(exp)
+                    options.append(i)
 
-    futs.sort(key=lambda x: x["expiry"])
-    fut = futs[0]
+        if not futs:
+            raise SystemExit(f"No live {self.underlying} futures found")
 
-    # Roll to next month if front expires very soon (optional safety)
-    if len(futs) > 1 and (fut["expiry"] - today).days <= 1:
-        fut = futs[1]
+        futs.sort(key=lambda x: x["expiry"])
+        fut = futs[0]
+        if len(futs) > 1 and (fut["expiry"] - today).days <= 1:
+            fut = futs[1]
 
-    exp_list = sorted(e for e in expiries if e >= today)
-    if not exp_list:
-        raise SystemExit("No option expiry found")
+        exp_list = sorted(e for e in expiries if e >= today)
+        if not exp_list:
+            raise SystemExit("No option expiry found")
 
-    nearest_exp = exp_list[0]
-    log.info(
-        "Future: %s (token %s, lot %d, exp %s) | Chain expiry: %s",
-        fut["symbol"], fut["token"], fut["lot"], fut["expiry"], nearest_exp
-    )
-    return fut["token"], fut["symbol"], fut["lot"], nearest_exp.isoformat()
+        nearest = exp_list[0]
+        self.fut_token = fut["token"]
+        self.fut_symbol = fut["symbol"]
+        self.lot = fut["lot"]
+        self.expiry = nearest.isoformat()
+
+        # Only keep options for the chosen expiry
+        for i in options:
+            if i["expiry"] == nearest:
+                tok = i["instrument_token"]
+                self.option_tokens.append(tok)
+                self.type_map[tok] = i["instrument_type"]
+
+        log.info(
+            "Future: %s (token %s, lot %d, exp %s) | Chain expiry: %s | options: %d",
+            self.fut_symbol, self.fut_token, self.lot, fut["expiry"],
+            self.expiry, len(self.option_tokens),
+        )
 
 
 # ---------------------------------------------------------------------------
 # Snapshot
 # ---------------------------------------------------------------------------
-def take_snapshot(kite: KiteConnect, fut_token: int, expiry: str, underlying: str = "NIFTY"):
+def take_snapshot(kite: KiteConnect, cache: ContractCache) -> dict:
     """
-    Returns dict:
-      put_day, call_day, put_oi, call_oi, ltp, pcr, timestamp
+    Returns:
+      put_oi, call_oi, ltp, pcr, missing, n_options, timestamp
     """
-    # Futures LTP
-    q = kite.quote([f"NFO:{kite.instruments('NFO')[0]['tradingsymbol']}"])  # fallback path below
-    # Better: use instrument token directly
-    fut_quote = kite.quote([fut_token])
-    # kite.quote accepts either token or exchange:symbol
-    # Prefer exchange:symbol for clarity, but token works in recent kiteconnect
+    # --- Futures LTP ---
+    ltp = 0.0
     try:
-        # Try token first
-        data = kite.quote([fut_token])
-        # response keys are usually "NFO:SYMBOL"
-        ltp = None
+        data = kite.quote([cache.fut_token])
         for v in data.values():
-            if v.get("instrument_token") == fut_token or len(data) == 1:
-                ltp = float(v["last_price"])
+            if v.get("instrument_token") == cache.fut_token or len(data) == 1:
+                ltp = float(v.get("last_price") or 0)
                 break
-        if ltp is None or ltp <= 0:
-            raise ValueError("no LTP")
-    except Exception:
-        # Fallback – fetch instruments again is expensive; use ltp endpoint
-        ltp = float(kite.ltp([fut_token])[str(fut_token)]["last_price"])
+        if ltp <= 0:
+            # fallback
+            ltp_data = kite.ltp([cache.fut_token])
+            # key can be token string or exchange:symbol
+            for v in ltp_data.values():
+                ltp = float(v.get("last_price") or 0)
+                if ltp > 0:
+                    break
+    except Exception as e:
+        raise RuntimeError(f"Failed to fetch futures LTP: {e}") from e
 
-    # Option chain via Kite (uses underlying + expiry)
-    # Note: kiteconnect does not have a high-level option_chain helper in all versions.
-    # We use the instruments we already have + quote in batches, OR the official
-    # option-chain style endpoint if available.
-    # Practical approach used here: use kite.instruments + selective quotes for
-    # near ATM strikes is incomplete. For full PE-CE we need full chain OI.
+    if ltp <= 0:
+        raise RuntimeError("Futures LTP is zero or missing")
 
-    # Zerodha Kite Connect does expose option chain data through the quote API
-    # when you request many instruments. For production we paginate strikes.
-
-    # Simpler reliable method for this collector:
-    # Use the official "option chain" style by fetching all CE/PE for the expiry
-    # from instruments list (already loaded) and quote them in chunks of 500.
-
-    instruments = kite.instruments("NFO")
-    ce_pe = [
-        i for i in instruments
-        if i.get("name") == underlying
-        and i["instrument_type"] in ("CE", "PE")
-        and i["expiry"].isoformat() == expiry
-    ]
-
-    if not ce_pe:
-        raise RuntimeError(f"No options found for {underlying} {expiry}")
-
-    put_day = call_day = put_oi = call_oi = 0.0
+    # --- Option OI (batched quotes) ---
+    put_oi = call_oi = 0.0
     missing = 0
-
-    # Quote in batches of 400 (safe under 500 limit)
-    tokens = [i["instrument_token"] for i in ce_pe]
     batch_size = 400
 
-    for start in range(0, len(tokens), batch_size):
-        batch = tokens[start:start + batch_size]
-        quotes = kite.quote(batch)
-        for tok, qdata in quotes.items():
-            # qdata may be keyed by "NFO:SYMBOL" or by token string
-            oi = qdata.get("oi")
-            # prev_oi is not always present in quote; for day change we need
-            # either previous snapshot or use oi - oi_day (not available).
-            # Kite quote returns current OI. We compute day change ourselves
-            # by subtracting the first snapshot of the day (or previous close).
-            # For bar deltas we keep previous total.
-            if oi is None:
-                missing += 1
-                continue
-            # We need instrument_type
-            # Reverse lookup is expensive; better to keep a map
-            # For simplicity we re-query the type from the original list
-            # (small N)
+    for start in range(0, len(cache.option_tokens), batch_size):
+        batch = cache.option_tokens[start : start + batch_size]
+        try:
+            quotes = kite.quote(batch)
+        except Exception as e:
+            logging.getLogger("pece-collector").warning("Quote batch failed: %s", e)
+            time.sleep(1.0)
+            continue
 
-    # Rebuild with type map for correctness
-    type_map = {i["instrument_token"]: i["instrument_type"] for i in ce_pe}
-    oi_map = {}
-
-    for start in range(0, len(tokens), batch_size):
-        batch = tokens[start:start + batch_size]
-        quotes = kite.quote(batch)
         for key, qdata in quotes.items():
             tok = qdata.get("instrument_token")
             if tok is None:
-                # try parse key
                 try:
                     tok = int(key)
-                except Exception:
+                except (TypeError, ValueError):
                     continue
             oi = qdata.get("oi")
             if oi is None:
                 missing += 1
                 continue
-            oi_map[tok] = float(oi)
-
-    for tok, oi in oi_map.items():
-        side = type_map.get(tok)
-        if side == "PE":
-            put_oi += oi
-        elif side == "CE":
-            call_oi += oi
-
-    # Day change = current total OI minus previous close total OI.
-    # We do not have prev_close OI from Kite easily for every strike.
-    # Practical solution used by most collectors:
-    # treat the first snapshot of the day as the zero baseline,
-    # subsequent snapshots give cumulative day change from that baseline.
-    # This matches the "day" column semantics used by the original bot
-    # when the CSV starts at 09:15.
+            side = cache.type_map.get(tok)
+            if side == "PE":
+                put_oi += float(oi)
+            elif side == "CE":
+                call_oi += float(oi)
 
     return {
         "put_oi": put_oi,
@@ -234,13 +198,13 @@ def take_snapshot(kite: KiteConnect, fut_token: int, expiry: str, underlying: st
         "ltp": ltp,
         "pcr": (put_oi / call_oi) if call_oi else 0.0,
         "missing": missing,
-        "n_options": len(ce_pe),
+        "n_options": len(cache.option_tokens),
         "timestamp": now_ist(),
     }
 
 
 # ---------------------------------------------------------------------------
-# CSV writer (exact format)
+# CSV writer (exact format expected by nifty_pece_bot.py)
 # ---------------------------------------------------------------------------
 class CsvWriter:
     HEADER = [
@@ -262,9 +226,15 @@ class CsvWriter:
             with open(self.path, "w", newline="") as f:
                 csv.writer(f).writerow(self.HEADER)
 
-    def append(self, time_label: str, ltp: float,
-               put_day: float, call_day: float,
-               put_bar: float, call_bar: float):
+    def append(
+        self,
+        time_label: str,
+        ltp: float,
+        put_day: float,
+        call_day: float,
+        put_bar: float,
+        call_bar: float,
+    ):
         row = [
             time_label,
             f"{ltp:.2f}",
@@ -278,24 +248,24 @@ class CsvWriter:
 
 
 # ---------------------------------------------------------------------------
-# Main loop
+# Main session loop
 # ---------------------------------------------------------------------------
 def run_session(kite: KiteConnect, args):
     log = logging.getLogger("pece-collector")
-    fut_token, fut_symbol, lot, expiry = find_contracts(kite, args.underlying)
+    cache = ContractCache(kite, args.underlying)
 
     today = now_ist().date()
     writer = CsvWriter(Path(args.data_dir), today)
 
-    # State for day / bar deltas
-    baseline_put = baseline_call = None          # first snapshot of day
-    prev_put = prev_call = None                  # previous bar totals
+    baseline_put: Optional[float] = None
+    baseline_call: Optional[float] = None
+    prev_put: Optional[float] = None
+    prev_call: Optional[float] = None
 
     bm = args.bar_minutes
     delay = args.snapshot_delay
     open_m = 9 * 60 + 15
     close_m = 15 * 60 + 30
-    sq_m = 15 * 60 + 15
 
     stop = False
 
@@ -306,8 +276,10 @@ def run_session(kite: KiteConnect, args):
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
 
-    log.info("Session start | future=%s | expiry=%s | CSV=%s",
-             fut_symbol, expiry, writer.path)
+    log.info(
+        "Session start | future=%s | expiry=%s | CSV=%s",
+        cache.fut_symbol, cache.expiry, writer.path,
+    )
 
     while not stop:
         now = now_ist()
@@ -318,34 +290,31 @@ def run_session(kite: KiteConnect, args):
             break
 
         # Align to next 5-min boundary + delay
-        # e.g. 09:15:00 + 4s, 09:20:00 + 4s …
-        slot = ((minutes - open_m) // bm) * bm + open_m
+        # e.g. 09:15:04, 09:20:04, …
         if minutes < open_m:
-            target = now.replace(hour=9, minute=15, second=delay, microsecond=0)
+            target = now.replace(hour=9, minute=15, second=int(delay), microsecond=0)
         else:
-            next_slot = slot + bm
-            if now.second < delay and minutes == slot:
-                # still inside the delay window of current slot
-                target = now.replace(second=delay, microsecond=0)
+            slot = ((minutes - open_m) // bm) * bm + open_m
+            if now.second < delay and (now.hour * 60 + now.minute) == slot:
+                target = now.replace(second=int(delay), microsecond=0)
             else:
+                next_slot = slot + bm
                 h, m = divmod(next_slot, 60)
-                target = now.replace(hour=h, minute=m, second=delay, microsecond=0)
+                target = now.replace(hour=h, minute=m, second=int(delay), microsecond=0)
                 if target <= now:
                     target += dt.timedelta(minutes=bm)
 
         sleep_s = (target - now).total_seconds()
         if sleep_s > 0:
-            log.debug("Sleep %.1fs until %s", sleep_s, target.strftime("%H:%M:%S"))
-            # sleep in small chunks so we can react to STOP / signal
             end = time.time() + sleep_s
             while time.time() < end and not stop:
                 time.sleep(min(1.0, end - time.time()))
             if stop:
                 break
 
-        # Take snapshot
+        # Snapshot
         try:
-            snap = take_snapshot(kite, fut_token, expiry, args.underlying)
+            snap = take_snapshot(kite, cache)
         except Exception as e:
             log.error("Snapshot failed: %s", e)
             time.sleep(5)
@@ -356,41 +325,33 @@ def run_session(kite: KiteConnect, args):
         ltp = snap["ltp"]
 
         if baseline_put is None:
+            # First bar of the day becomes the zero baseline
             baseline_put = put_oi
             baseline_call = call_oi
-            put_day = put_oi - baseline_put          # 0 on first bar
-            call_day = call_oi - baseline_call
-            put_bar = put_day
-            call_bar = call_day
-            valid = True
+            put_day = 0.0
+            call_day = 0.0
+            put_bar = 0.0
+            call_bar = 0.0
         else:
             put_day = put_oi - baseline_put
             call_day = call_oi - baseline_call
-            put_bar = put_oi - (prev_put or put_oi)
-            call_bar = call_oi - (prev_call or call_oi)
-            valid = True
+            put_bar = put_oi - (prev_put if prev_put is not None else put_oi)
+            call_bar = call_oi - (prev_call if prev_call is not None else call_oi)
 
         prev_put, prev_call = put_oi, call_oi
 
-        # Label is the START of the bar (09:15 for the 09:15-09:20 window)
+        # Label = bar START time (matches original bot convention)
         label_m = ((now.hour * 60 + now.minute - open_m) // bm) * bm + open_m
         if label_m < open_m:
             label_m = open_m
 
-        writer.append(
-            hm(label_m),
-            ltp,
-            put_day,
-            call_day,
-            put_bar,
-            call_bar,
-        )
+        writer.append(hm(label_m), ltp, put_day, call_day, put_bar, call_bar)
 
         log.info(
             "bar %s  ltp=%.1f  put_day=%+.0f  call_day=%+.0f  PE-CE(day)=%+.0f  "
             "bar PE-CE=%+.0f  PCR=%.2f  options=%d missing=%d",
             hm(label_m), ltp, put_day, call_day, put_day - call_day,
-            put_bar - call_bar, snap["pcr"], snap["n_options"], snap["missing"]
+            put_bar - call_bar, snap["pcr"], snap["n_options"], snap["missing"],
         )
 
         if args.once:
@@ -406,8 +367,12 @@ def main():
     ap.add_argument("--data-dir", default="data", help="Directory for CSV output")
     ap.add_argument("--underlying", default="NIFTY")
     ap.add_argument("--bar-minutes", type=int, default=5)
-    ap.add_argument("--snapshot-delay", type=float, default=4.0,
-                    help="Seconds after the bar boundary to take the snapshot")
+    ap.add_argument(
+        "--snapshot-delay",
+        type=float,
+        default=4.0,
+        help="Seconds after the bar boundary to take the snapshot",
+    )
     ap.add_argument("--once", action="store_true", help="Take one snapshot and exit")
     args = ap.parse_args()
 
@@ -421,7 +386,6 @@ def main():
 
     log = setup_logging()
     try:
-        # Quick auth check
         profile = kite.profile()
         log.info("Logged in as %s (%s)", profile.get("user_name"), profile.get("user_id"))
     except Exception as e:
